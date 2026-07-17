@@ -1,0 +1,123 @@
+"""
+Weekly theme extraction pipeline.
+Strategy: summarize → cluster → synthesize (much cheaper than raw LLM on all tickets).
+
+Step 1: Summarize each ticket to 1 sentence (reduces tokens ~10x)
+Step 2: TF-IDF + k-means clustering on summaries (no LLM cost)
+Step 3: GPT-3.5 synthesizes a theme name + action per cluster
+"""
+import pandas as pd
+import numpy as np
+import os
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.cluster import KMeans
+
+from langchain_openai import ChatOpenAI
+from langchain.prompts import ChatPromptTemplate
+from langchain.schema.output_parser import StrOutputParser
+
+SUMMARIZE_PROMPT = ChatPromptTemplate.from_template(
+    "Summarize this customer support ticket in one sentence, focusing on the core issue:\n\n{ticket}"
+)
+
+THEME_PROMPT = ChatPromptTemplate.from_template(
+    """You are a product analyst. Below are {n} summarized customer support tickets 
+about "{category}" issues from this week:
+
+{summaries}
+
+Identify the top {n_themes} distinct themes. For each provide:
+- Theme name (5 words max, action-oriented)
+- Root cause (1 sentence)  
+- Recommended action (1 sentence)
+- Estimated affected tickets: N
+
+Format as JSON array. Be specific; avoid generic themes like "general dissatisfaction"."""
+)
+
+
+def batch_summarize(tickets: list, model_name: str = "gpt-3.5-turbo") -> list:
+    """Summarize tickets in batches to reduce latency."""
+    llm = ChatOpenAI(model=model_name, temperature=0, max_tokens=60)
+    chain = SUMMARIZE_PROMPT | llm | StrOutputParser()
+    summaries = []
+    for ticket in tickets:
+        try:
+            summaries.append(chain.invoke({"ticket": ticket}))
+        except Exception:
+            summaries.append(ticket[:100])   # fallback: truncate
+    return summaries
+
+
+def cluster_summaries(summaries: list, n_clusters: int = 5) -> np.ndarray:
+    """TF-IDF + k-means — no LLM cost for clustering."""
+    vec = TfidfVectorizer(max_features=500, stop_words="english", ngram_range=(1, 2))
+    X = vec.fit_transform(summaries)
+    km = KMeans(n_clusters=min(n_clusters, len(summaries)), random_state=42, n_init=10)
+    return km.fit_predict(X)
+
+
+def synthesize_themes(summaries: list, labels: np.ndarray, category: str,
+                       model_name: str = "gpt-3.5-turbo") -> str:
+    """One LLM call per cluster group → theme name + action."""
+    llm = ChatOpenAI(model=model_name, temperature=0.3, max_tokens=400)
+    chain = THEME_PROMPT | llm | StrOutputParser()
+
+    cluster_summaries = {}
+    for label, summary in zip(labels, summaries):
+        cluster_summaries.setdefault(label, []).append(summary)
+
+    results = []
+    for cluster_id, cluster_sums in cluster_summaries.items():
+        theme = chain.invoke({
+            "n": len(cluster_sums),
+            "category": category,
+            "summaries": "\n".join(f"- {s}" for s in cluster_sums[:15]),  # cap at 15
+            "n_themes": 1,
+        })
+        results.append(f"Cluster {cluster_id} ({len(cluster_sums)} tickets):\n{theme}")
+
+    return "\n\n".join(results)
+
+
+def run_weekly_extraction(tickets_path: str, output_path: str = "data/weekly_themes.md",
+                           model_name: str = "gpt-3.5-turbo", days_back: int = 7):
+    df = pd.read_csv(tickets_path, parse_dates=["created_at"])
+    cutoff = df["created_at"].max() - pd.Timedelta(days=days_back)
+    week_df = df[df["created_at"] >= cutoff].copy()
+
+    if len(week_df) == 0:
+        print("No recent tickets found.")
+        return
+
+    print(f"Extracting themes from {len(week_df)} tickets ({days_back}-day window)...")
+    all_sections = [f"# Weekly Theme Report — {cutoff.date()} to {df['created_at'].max().date()}\n"]
+
+    for cat in week_df["category"].unique():
+        cat_df = week_df[week_df["category"] == cat]
+        if len(cat_df) < 5:
+            continue
+
+        print(f"  {cat}: {len(cat_df)} tickets — summarizing...")
+        summaries = batch_summarize(cat_df["text"].tolist(), model_name)
+
+        n_clusters = min(4, max(2, len(cat_df) // 10))
+        labels = cluster_summaries(summaries, n_clusters)
+
+        print(f"  {cat}: synthesizing {n_clusters} themes...")
+        themes = synthesize_themes(summaries, labels, cat, model_name)
+
+        all_sections.append(f"\n## {cat.replace('_', ' ').title()} ({len(cat_df)} tickets)\n{themes}")
+
+    report = "\n".join(all_sections)
+    with open(output_path, "w") as f:
+        f.write(report)
+
+    print(f"Report saved → {output_path}")
+    return report
+
+
+if __name__ == "__main__":
+    import sys
+    path = sys.argv[1] if len(sys.argv) > 1 else "data/support_tickets.csv"
+    run_weekly_extraction(path)

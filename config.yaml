@@ -1,0 +1,27 @@
+training:
+  epochs: 6
+  batch_size: 16
+  learning_rate: 2e-5
+  freeze_epochs: 2         # freeze BERT for first N epochs (gradual unfreezing)
+  unfreeze_top_layers: 4   # unfreeze top N transformer layers after freeze_epochs
+
+categories:
+  - billing
+  - product_bug
+  - shipping
+  - account_access
+  - general
+
+theme_extraction:
+  model: gpt-3.5-turbo     # cheaper than gpt-4; good enough for theme synthesis
+  days_back: 7
+  n_clusters: 4
+  min_tickets_for_extraction: 5
+
+routing:
+  severity_threshold: 0.7  # tickets above this get routed to Jira/Slack
+  high_priority_categories: [product_bug, billing]
+
+data:
+  tickets_path: data/support_tickets.csv
+  model_dir: models/bert_classifier
